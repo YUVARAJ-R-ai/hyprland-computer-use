@@ -67,4 +67,4 @@ This is one part of [Enma](https://github.com/YUVARAJ-R-ai/enma-hyprland), a com
 
 ## Licence
 
-No licence is chosen yet. Until then you may read and try the code, but not reuse or republish it.
+[MIT](LICENSE): use it, change it and build on it. Keep the copyright notice.
