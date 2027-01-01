@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# The agents' own screen (spec 6.2): a nested compositor (cage) in a tile, so agents never take
+# the owner's cursor. The cockpit tools send their actions to it when "agents act on" = own.
+#   tools/agent-screen start | stop | status
+set -euo pipefail
+rt="${XDG_RUNTIME_DIR:-/tmp}/os-rise"
+pidf="$rt/agent-screen.pid"
+disp="$rt/agent-display"
+mkdir -p "$rt/agent-pids"
+
+running() { [ -f "$pidf" ] && kill -0 "$(cat "$pidf")" 2>/dev/null; }
+
+case "${1:-status}" in
+  start)
+    if running; then echo "agent screen already running on $(cat "$disp" 2>/dev/null)"; exit 0; fi
+    rm -f "$disp"
+    # The child records cage's Wayland socket, then just holds the screen open for agents' apps.
+    cage -- sh -c 'printf "%s" "$WAYLAND_DISPLAY" > "$1"; exec sleep infinity' sh "$disp" >/dev/null 2>&1 &
+    pid=$!
+    echo "$pid" >"$pidf"
+    # The abort key covers it: "<pid> <start time>" so a reused PID is never signalled.
+    echo "$pid $(cut -d')' -f2- "/proc/$pid/stat" | awk '{print $20}')" >"$rt/agent-pids/$pid.pid"
+    for _ in $(seq 1 50); do [ -s "$disp" ] && break; sleep 0.1; done
+    [ -s "$disp" ] || { echo "agent screen did not come up" >&2; exit 1; }
+    echo "agent screen running on $(cat "$disp") (pid $pid)"
+    ;;
+  stop)
+    if running; then pid=$(cat "$pidf"); kill "$pid" 2>/dev/null || true; rm -f "$rt/agent-pids/$pid.pid"; fi
+    rm -f "$pidf" "$disp"
+    echo "agent screen stopped"
+    ;;
+  status)
+    if running; then echo "running on $(cat "$disp" 2>/dev/null) (pid $(cat "$pidf"))"; else echo "not running"; exit 3; fi
+    ;;
+  *) echo "usage: agent-screen start|stop|status" >&2; exit 2 ;;
+esac

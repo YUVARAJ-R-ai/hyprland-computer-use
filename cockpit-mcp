@@ -1,0 +1,378 @@
+#!/usr/bin/env python3
+"""OS Rise cockpit tools: an MCP server (stdio, JSON-RPC 2.0) any Orca agent can use (spec 6.2).
+
+Reads are always allowed. On the agent's own screen (tools/agent-screen) typing, keys, opening and
+its clipboard are free. On the owner's desktop everything that changes something needs one approval
+per agent session, asked in the dock and answered with one key. Windows and desktops are always the
+owner's, so moving, closing or switching those asks in both modes. Everything an agent does lights
+the HUD blue and goes to the Flight Log. Starts when an agent uses it, exits after.
+Stdlib only.
+"""
+
+import base64
+import json
+import os
+import pathlib
+import re
+import shlex
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+
+RT = pathlib.Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp")) / "os-rise"
+QS = shlex.split(os.environ.get("OS_RISE_QS_ARGS", "qs -c os-rise"))
+POLL = float(os.environ.get("OS_RISE_APPROVAL_POLL", "0.3"))
+WAIT = float(os.environ.get("OS_RISE_APPROVAL_TIMEOUT", "60"))
+WTYPE = ["wtype", "-s", "150"]   # the wait: programs miss keys pressed right after a keyboard appears
+BROWSER = os.environ.get("OS_RISE_AGENT_BROWSER", "google-chrome-stable")
+SESSION = uuid.uuid4().hex[:8]
+DESKTOP = {"close_window", "move_window", "focus_window", "switch_workspace"}   # only ever the owner's desktop: always ask
+GATED = DESKTOP | {"type_text", "press_keys", "click", "clipboard_read", "open", "browser_open"}   # ask when acting on the owner's desktop
+STATE = {"agent": "agent-" + SESSION[:4]}
+
+
+class ToolError(Exception):
+    pass
+
+
+def run(cmd, env=None, timeout=20):
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise ToolError(f"{cmd[0]}: {e}")
+    if r.returncode != 0:
+        raise ToolError((r.stderr or r.stdout).strip() or f"{cmd[0]} failed")
+    return r.stdout
+
+
+def ipc(*args):
+    return run(QS + ["ipc", "call", *args], timeout=10).strip()
+
+
+def act_on():
+    try:
+        return "own" if ipc("agents", "actOn") == "own" else "desktop"
+    except ToolError:
+        return "desktop"
+
+
+def agent_display():
+    try:
+        return (RT / "agent-display").read_text().strip() or None
+    except OSError:
+        return None
+
+
+def target_env(own):
+    if not own:
+        return dict(os.environ)
+    d = agent_display()
+    if not d:
+        raise ToolError("no agent screen is running: start it with `tools/agent-screen start`")
+    return dict(os.environ, WAYLAND_DISPLAY=d)
+
+
+def window(address=None):
+    """A window in words the owner knows: its title and app. Without an address, the one in front."""
+    try:
+        w = json.loads(run(["hyprctl", "activewindow", "-j"])) if address is None else next(
+            (c for c in json.loads(run(["hyprctl", "clients", "-j"])) if c.get("address") == address), {})
+        return f"{w['title'][:60]} ({w['class']})"
+    except (ToolError, ValueError, KeyError, TypeError, AttributeError):
+        return "the window in front" if address is None else f"window {address}"
+
+
+def shown(typed):
+    """Typed text for the question. Enter runs a command, so it is visible; a long text shows its start, end and length."""
+    s = typed.replace("\r", "\n").replace("\n", "⏎")
+    return f"“{s}”" if len(s) <= 90 else f"“{s[:50]} … {s[-30:]}” ({len(s)} letters)"
+
+
+def question(action, a):
+    """What exactly the owner would allow. Bad arguments fail here, before anybody is asked."""
+    if action == "type_text":
+        return f"{shown(need(a, 'text'))} into {window()}"
+    if action == "press_keys":
+        return f"{', '.join(combos(a))[:120]} in {window()}"
+    if action == "click":
+        side = "" if a.get("button", "left") == "left" else f"with the {need(a, 'button', 'right|middle')} button "
+        return f"{side}at {need(a, 'x', kind=int)}, {need(a, 'y', kind=int)}"
+    if action == "switch_workspace":
+        return f"desktop {need(a, 'id', kind=int)}"
+    if action == "move_window":
+        return f"{window(need(a, 'address', ADDR))} to desktop {need(a, 'workspace', kind=int)}"
+    if action in ("close_window", "focus_window"):
+        return window(need(a, "address", ADDR))
+    return shorten(need(a, "url" if action == "browser_open" else "target")) if action != "clipboard_read" else ""
+
+
+def shorten(s):
+    return s if len(s) <= 160 else f"{s[:120]} … {s[-30:]}"
+
+
+def approve(action, args, own):
+    if action not in GATED or (own and action not in DESKTOP):
+        return
+    asked = question(action, args)
+    rid = f"{SESSION}-{uuid.uuid4().hex[:6]}"
+    try:
+        r = ipc("agents", "request", rid, STATE["agent"], action, asked, "false")
+    except ToolError as e:
+        raise ToolError(f"approval needed, but the cockpit didn't answer ({e})")
+    try:
+        deadline = time.time() + WAIT
+        while r == "pending" and time.time() < deadline:
+            time.sleep(POLL)
+            r = ipc("agents", "decision", rid)
+    finally:
+        if r == "pending":   # nobody waits for it any more: a later yes must not count
+            r = ipc("agents", "withdraw", rid)
+    if r == "approved":
+        return
+    raise ToolError("the owner denied this" if r == "denied" else "no answer from the owner; nothing was done")
+
+
+def light(action, detail):
+    try:
+        ipc("agents", "activity", STATE["agent"], action, str(detail)[:120])
+    except ToolError:
+        pass
+
+
+def register(pid):
+    """For the abort key: "<pid> <start time>", so a reused PID is never signalled."""
+    d = RT / "agent-pids"
+    d.mkdir(parents=True, exist_ok=True)
+    try:
+        start = pathlib.Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[19]
+    except (OSError, IndexError):
+        return
+    (d / f"{pid}.pid").write_text(f"{pid} {start}\n")
+
+
+def need(args, key, pattern=None, kind=str):
+    v = args.get(key)
+    if v is None or (kind is str and not isinstance(v, str)) or (kind is int and (not isinstance(v, int) or isinstance(v, bool))):
+        raise ToolError(f"{key} must be a {kind.__name__}")
+    if pattern and not re.fullmatch(pattern, str(v)):
+        raise ToolError(f"{key} has an unexpected format")
+    return v
+
+
+def text(s):
+    return {"content": [{"type": "text", "text": s if isinstance(s, str) else json.dumps(s)}]}
+
+
+# --- tools ------------------------------------------------------------------------------------
+ADDR = r"0x[0-9a-fA-F]+"
+
+
+def t_list_windows(a, own):
+    return text(run(["hyprctl", "clients", "-j"]))
+
+
+def t_list_workspaces(a, own):
+    return text(run(["hyprctl", "workspaces", "-j"]))
+
+
+def t_focused_window(a, own):
+    return text(run(["hyprctl", "activewindow", "-j"]))
+
+
+def t_notifications(a, own):
+    return text(ipc("notifs", "recent", str(int(a.get("limit", 20)))))
+
+
+def t_clipboard_read(a, own):
+    return text(run(["wl-paste", "--no-newline"], env=target_env(own)))
+
+
+def t_battery_network(a, own):
+    info = {}
+    for b in sorted(pathlib.Path("/sys/class/power_supply").glob("BAT*")):
+        try:
+            info[b.name] = {"capacity": int((b / "capacity").read_text()), "status": (b / "status").read_text().strip()}
+        except (OSError, ValueError):
+            pass
+    try:
+        info["wifi"] = [l.split(":", 1)[1] for l in run(["nmcli", "-t", "-f", "ACTIVE,SSID", "dev", "wifi"]).splitlines() if l.startswith("yes:")]
+    except ToolError:
+        info["wifi"] = None
+    return text(info)
+
+
+def t_screenshot(a, own):
+    scale = float(a.get("scale", 0.5))
+    if not 0.1 <= scale <= 1:
+        raise ToolError("scale must be between 0.1 and 1")
+    geo = None
+    if "window" in a and not own:
+        addr = need(a, "window", ADDR)
+        w = [c for c in json.loads(run(["hyprctl", "clients", "-j"])) if c.get("address") == addr]
+        if not w:
+            raise ToolError(f"no window {addr}")
+        geo = f"{w[0]['at'][0]},{w[0]['at'][1]} {w[0]['size'][0]}x{w[0]['size'][1]}"
+    elif "region" in a:
+        geo = need(a, "region", r"\d+,\d+ \d+x\d+")
+    with tempfile.TemporaryDirectory() as d:
+        out = os.path.join(d, "shot.png")
+        run(["grim", "-s", str(scale)] + (["-g", geo] if geo else []) + [out], env=target_env(own))
+        data = base64.b64encode(pathlib.Path(out).read_bytes()).decode()
+    return {"content": [{"type": "image", "data": data, "mimeType": "image/png"}]}
+
+
+def t_focus_window(a, own):
+    return text(run(["hyprctl", "dispatch", "focuswindow", "address:" + need(a, "address", ADDR)]))
+
+
+def t_move_window(a, own):
+    ws = need(a, "workspace", kind=int)
+    return text(run(["hyprctl", "dispatch", "movetoworkspacesilent", f"{ws},address:{need(a, 'address', ADDR)}"]))
+
+
+def t_close_window(a, own):
+    return text(run(["hyprctl", "dispatch", "closewindow", "address:" + need(a, "address", ADDR)]))
+
+
+def t_switch_workspace(a, own):
+    return text(run(["hyprctl", "dispatch", "workspace", str(need(a, "id", kind=int))]))
+
+
+def t_open(a, own):
+    target = need(a, "target")
+    env = target_env(own)
+    if re.match(r"^(https?://|file://|/|~)", target):
+        return text(run(["xdg-open", os.path.expanduser(target)], env=env) or "opened")
+    app = need(a, "target", r"[\w.+-]+")
+    if own:
+        p = subprocess.Popen([app], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        register(p.pid)
+        return text(f"started {app} (pid {p.pid}) on the agent screen")
+    return text(run(["hyprctl", "dispatch", "exec", app]))
+
+
+def t_type_text(a, own):
+    return text(run(WTYPE + ["--", need(a, "text")], env=target_env(own)) or "typed")
+
+
+def combos(a):
+    keys = a.get("keys")
+    if not isinstance(keys, list) or not keys:
+        raise ToolError("keys must be a non-empty list like [\"ctrl+c\", \"Return\"]")
+    for combo in keys:
+        if not isinstance(combo, str) or not re.fullmatch(r"[A-Za-z0-9_+-]+", combo):
+            raise ToolError(f"bad key: {combo!r}")
+    return keys
+
+
+def t_press_keys(a, own):
+    cmd = list(WTYPE)
+    for combo in combos(a):
+        *mods, key = combo.split("+")
+        cmd += sum((["-M", m] for m in mods), []) + ["-k", key] + sum((["-m", m] for m in reversed(mods)), [])
+    return text(run(cmd, env=target_env(own)) or "pressed")
+
+
+def t_click(a, own):
+    if own:
+        raise ToolError("clicks on the agent screen aren't supported; use keys or browser_open (CDP)")
+    x, y = need(a, "x", kind=int), need(a, "y", kind=int)
+    button = {"left": "0xC0", "right": "0xC1", "middle": "0xC2"}.get(a.get("button", "left"))
+    if not button:
+        raise ToolError("button must be left, right or middle")
+    run(["hyprctl", "dispatch", "movecursor", str(x), str(y)])
+    return text(run(["ydotool", "click", button]) or "clicked")
+
+
+def t_hud_message(a, own):
+    return text(ipc("notifs", "post", STATE["agent"], need(a, "text")[:300], ""))
+
+
+def t_browser_open(a, own):
+    url = need(a, "url", r"https?://\S+")
+    profile = RT / "agent-browser"
+    profile.mkdir(parents=True, exist_ok=True)
+    p = subprocess.Popen([BROWSER, "--remote-debugging-port=9333", f"--user-data-dir={profile}", "--ozone-platform=wayland", url],
+                         env=target_env(own), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    register(p.pid)
+    return text({"cdp": "http://127.0.0.1:9333", "pid": p.pid, "note": "Drive it with Playwright/CDP (connect_over_cdp); its own profile, never the owner's."})
+
+
+def schema(props=None, required=()):
+    return {"type": "object", "properties": props or {}, "required": list(required)}
+
+
+S, I = {"type": "string"}, {"type": "integer"}
+TOOLS = {
+    "list_windows": ("Windows on the owner's desktop (hyprctl clients).", schema(), t_list_windows),
+    "list_workspaces": ("Workspaces (hyprctl workspaces).", schema(), t_list_workspaces),
+    "focused_window": ("The window in front.", schema(), t_focused_window),
+    "notifications": ("Recent notifications.", schema({"limit": I}), t_notifications),
+    "clipboard_read": ("Read the clipboard (asks the owner first on their desktop).", schema(), t_clipboard_read),
+    "battery_network": ("Battery level and Wi-Fi.", schema(), t_battery_network),
+    "screenshot": ("Screenshot of a window, a region ('x,y wxh') or the screen, half scale by default.", schema({"window": S, "region": S, "scale": {"type": "number"}}), t_screenshot),
+    "focus_window": ("Focus a window by address (asks the owner first).", schema({"address": S}, ["address"]), t_focus_window),
+    "move_window": ("Move a window to a workspace (asks the owner first).", schema({"address": S, "workspace": I}, ["address", "workspace"]), t_move_window),
+    "close_window": ("Close a window (asks the owner first).", schema({"address": S}, ["address"]), t_close_window),
+    "switch_workspace": ("Switch to a workspace (asks the owner first).", schema({"id": I}, ["id"]), t_switch_workspace),
+    "open": ("Open an app (by name) or a URL/path (asks the owner first on their desktop).", schema({"target": S}, ["target"]), t_open),
+    "type_text": ("Type text into the focused window (asks the owner first on their desktop).", schema({"text": S}, ["text"]), t_type_text),
+    "press_keys": ("Press keys, e.g. [\"ctrl+c\", \"Return\"] (asks first on the desktop).", schema({"keys": {"type": "array", "items": S}}, ["keys"]), t_press_keys),
+    "click": ("Click at x,y on the owner's desktop (asks first).", schema({"x": I, "y": I, "button": S}, ["x", "y"]), t_click),
+    "hud_message": ("Show a message on the cockpit HUD.", schema({"text": S}, ["text"]), t_hud_message),
+    "browser_open": ("Open a browser for this agent (separate profile, CDP on :9333; asks the owner first on their desktop).", schema({"url": S}, ["url"]), t_browser_open),
+}
+
+
+def call(name, args):
+    if not isinstance(args, dict):
+        raise ToolError("arguments must be an object")
+    own = act_on() == "own"
+    approve(name, args, own)
+    light(name, args.get("address") or args.get("target") or args.get("url") or args.get("window") or "")
+    return TOOLS[name][2](args, own)
+
+
+def handle(msg):
+    method, mid, params = msg.get("method"), msg.get("id"), msg.get("params") or {}
+    if method == "initialize":
+        name = (params.get("clientInfo") or {}).get("name") or "agent"
+        STATE["agent"] = f"{re.sub(r'[^\w.-]', '', name)[:24]}-{SESSION[:4]}"
+        return {"protocolVersion": params.get("protocolVersion", "2025-03-26"), "capabilities": {"tools": {}},
+                "serverInfo": {"name": "os-rise-cockpit", "version": "1.0"}}
+    if method == "tools/list":
+        return {"tools": [{"name": n, "description": d, "inputSchema": s} for n, (d, s, _) in TOOLS.items()]}
+    if method == "tools/call":
+        if params.get("name") not in list(TOOLS):   # a list: the name can be anything
+            raise LookupError(f"unknown tool {params.get('name')}")
+        try:
+            return call(params["name"], params.get("arguments") or {})
+        except Exception as e:   # one bad request must not take the tools away from the agent
+            return {"content": [{"type": "text", "text": str(e) if isinstance(e, ToolError) else f"bad request: {e}"}], "isError": True}
+    if method == "ping":
+        return {}
+    raise LookupError(f"unknown method {method}")
+
+
+def main():
+    for line in sys.stdin:
+        if not line.strip():
+            continue
+        try:
+            msg = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(msg, dict) or "id" not in msg:
+            continue   # notifications need no answer
+        try:
+            reply = {"jsonrpc": "2.0", "id": msg["id"], "result": handle(msg)}
+        except Exception as e:
+            reply = {"jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32602, "message": str(e)}}
+        sys.stdout.write(json.dumps(reply) + "\n")
+        sys.stdout.flush()
+
+
+if __name__ == "__main__":
+    main()
