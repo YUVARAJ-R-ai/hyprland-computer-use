@@ -18,7 +18,7 @@ Goal, in the owner's words: Claude should be as capable on Linux as it is on Win
 3. **Pictures only when asked**, of one part of one window. Some apps (games, some terminals) describe nothing.
 4. **Permission for each app**, asked once for a session: "May Claude see and use Spotify?" No answer means no. Never the whole screen. **The owner has not yet said yes to pictures or text of their windows going to the AI: ask before the first real use.**
 5. **A sign on screen** while the agent acts, and the stop key Super+Escape.
-6. **Mouse** as the last resort: the virtual pointer in `hidden-desktop` (`class Mouse`) needs no system change, unlike ydotool.
+6. **Mouse** as the last resort: the virtual pointer in `headless-hyprland` (`class Mouse`) needs no system change, unlike ydotool.
 
 ## Known traps
 

@@ -8,7 +8,7 @@
     pkgs = nixpkgs.legacyPackages.x86_64-linux;
   in {
     packages.x86_64-linux.default = pkgs.writeShellApplication {
-      name = "wayland-agent-desktop";
+      name = "hyprland-computer-use";
       runtimeInputs = [pkgs.wtype pkgs.grim pkgs.wl-clipboard pkgs.xdg-utils];
       text = ''exec ${pkgs.python3}/bin/python3 ${self}/cockpit-mcp "$@"'';
     };
